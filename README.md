@@ -29,7 +29,7 @@ From Dec 4 to Dec 25, 2026 my private runner logged 1,273 write runs and 1,211 r
 
 You need macOS or Linux, git, bash and Python 3.9 or newer. Real runs also need the Codex CLI, already signed in. The tests do not.
 
-Put the runner in your own repo and write a task file for it. The task in `examples/` is for a made-up app, so it shows the format but will not run here.
+Copy `bin/run-agent.sh` and `RULES.md` to your own repo, keep the same layout, and add `logs/` to `.gitignore`. Commit that, then write a task file. The task in `examples/` is for a made-up app, so it shows the format but will not run here.
 
 ```bash
 git worktree add ../my-task -b my-task
