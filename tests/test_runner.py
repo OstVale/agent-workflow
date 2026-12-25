@@ -2,10 +2,12 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "bin/run-agent.sh"
@@ -25,6 +27,8 @@ class RunnerTests(unittest.TestCase):
                         AGENT_MODEL="sample", AGENT_EFFORT="high", LOG_DIR=str(self.logs),
                         MAX_PARALLEL="1", SLOT_WAIT_S="0.05", GIT_CONFIG_GLOBAL=os.devnull,
                         GIT_CONFIG_NOSYSTEM="1")
+        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+            self.env.pop(key, None)
         self.main.mkdir()
         self.git("init", cwd=self.main)
         self.git("config", "user.name", "Test", cwd=self.main)
@@ -86,6 +90,50 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertIn("Z job write start ", lines[0])
         self.assertIn("Z job write finish=0 ", lines[1])
+
+    def outer_env(self):
+        git_dir = self.main / ".git"
+        return dict(self.env, GIT_DIR=str(git_dir), GIT_WORK_TREE=str(self.main),
+                    GIT_INDEX_FILE=str(git_dir / "index"), GIT_COMMON_DIR=str(git_dir))
+
+    def test_runner_ignores_git_env(self):
+        with patch.object(self, "env", self.outer_env()):
+            self.finish(self.start("write", "stage"))
+        self.check_call("workspace-write")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Add change")
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.main), self.head)
+
+    def test_setup_ignores_git_env(self):
+        self.git("config", "user.name", "Outer", cwd=self.main)
+        config = self.main / ".git/config"
+        before = config.read_bytes()
+        result = subprocess.run([sys.executable, "-m", "unittest", "test_runner.RunnerTests.test_review"],
+                                cwd=ROOT / "tests", env=self.outer_env(), capture_output=True, text=True)
+        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.main), self.head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_pending_merge(self):
+        self.git("commit", "--allow-empty", "-m", "Next", cwd=self.main)
+        target = self.git("rev-parse", "HEAD", cwd=self.main)
+        self.git("merge", "--no-commit", "--no-ff", "-s", "ours", target)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.refused("MERGE_HEAD", "write")
+        self.assertFalse((self.logs / "job.jsonl").exists())
+
+    def test_pending_revert(self):
+        marker = Path(self.git("rev-parse", "--absolute-git-dir")) / "REVERT_HEAD"
+        marker.write_text(self.head + "\n")
+        self.refused("REVERT_HEAD", "write")
+        self.finish(self.start())
+
+    def test_operation_before_commit(self):
+        job = self.hold("write")
+        marker = Path(self.git("rev-parse", "--absolute-git-dir")) / "CHERRY_PICK_HEAD"
+        marker.write_text(self.head + "\n")
+        (self.logs / "release").touch()
+        self.assertIn("CHERRY_PICK_HEAD", self.finish(job, False))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
 
     def test_staged_message(self):
         self.finish(self.start("write", "stage"))
@@ -193,10 +241,10 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("changed", self.finish(self.start(action="edit"), False))
 
     def test_review_head_change(self):
-        self.git("commit", "--allow-empty", "-m", "Next")
-        self.assertIn("changed", self.finish(self.start(action="switch"), False))
+        self.refused("changed HEAD", action="commit")
         self.assertEqual(self.git("status", "--porcelain"), "")
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), "refs/heads/task")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.head)
 
     def test_review_branch(self):
         self.refused("branch", action="branch")

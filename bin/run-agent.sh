@@ -1,5 +1,6 @@
 #!/bin/bash
 set -eu
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
 fail() { echo "$*" >&2; exit 1; }
 [ "$#" -eq 4 ] || fail "Usage: run-agent.sh <name> <worktree> <task.md> <write|review>"
@@ -29,6 +30,12 @@ limit=${MAX_PARALLEL:-12}
 in_tree() { git -C "$tree" "$@"; }
 status() { in_tree status --porcelain=v1 --untracked-files=all; }
 branch() { in_tree symbolic-ref -q HEAD || [ "$?" = 1 ]; }
+check_operation() {
+    local marker
+    for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+        [ ! -e "$git_dir/$marker" ] || fail "Git operation in progress: $marker"
+    done
+}
 git_dir=$(in_tree rev-parse --absolute-git-dir)
 [ -d "$git_dir" ] || fail "Cannot resolve git directory"
 if [ "$mode" = write ]; then
@@ -106,6 +113,7 @@ head=$(in_tree rev-parse --verify HEAD)
 ref=$(branch)
 message=$tree/COMMIT_MSG.txt
 if [ "$mode" = write ]; then
+    check_operation
     [ -n "$ref" ] || fail "Refusing to write with detached HEAD"
     [ ! -e "$message" ] && [ ! -L "$message" ] || fail "Commit message already exists"
     ignored=$(mktemp "$logs/slots/ignored.XXXXXXXX")
@@ -157,6 +165,7 @@ with open(sys.argv[2], "rb") as paths:
 PY
     fi
     if in_tree diff --cached --quiet; then fail "No changes to commit"; fi
+    check_operation
     in_tree commit -F "$message"
     rm "$message"
 fi
