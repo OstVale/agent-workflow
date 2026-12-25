@@ -46,7 +46,7 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIsNone(self.hook())
         self.usage(320000)
         message = self.hook()
-        for part in ("320 k", "current step", "decisions", "open questions", "waiting for"):
+        for part in ("320 k", "Compaction may be close", "current step", "decisions", "open questions", "waiting for"):
             self.assertIn(part, message)
 
     def test_step_and_reset(self):
@@ -58,6 +58,8 @@ class ContextGuardTests(unittest.TestCase):
 
     def test_custom_limits(self):
         self.env.update(CONTEXT_GUARD_WARN="8000", CONTEXT_GUARD_STEP="1000")
+        self.usage(7999)
+        self.assertIsNone(self.hook())
         self.usage(8000)
         self.assertTrue(self.hook())
         self.usage(8999)
@@ -98,6 +100,29 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIsNone(self.hook())
         self.append("broken")
         self.assertIsNone(self.hook())
+
+    def test_cache_counters(self):
+        for key in ("cache_creation_input_tokens", "cache_read_input_tokens"):
+            for count in (319999, 320000):
+                self.append(json.dumps(dict(type="assistant", message=dict(usage={key: count}))))
+                self.assertEqual(bool(self.hook("UserPromptSubmit")), count == 320000)
+
+    def test_empty_usage(self):
+        self.usage(320000)
+        self.append('{"type":"assistant","message":{"usage":{}}}')
+        self.assertTrue(self.hook())
+        self.path.write_text('{"type":"assistant","message":{"usage":{"output_tokens":1}}}\n')
+        self.assertIsNone(self.hook())
+        self.usage(320000)
+        self.assertIsNone(self.hook())
+
+    def test_tail_limit(self):
+        self.usage(320000)
+        self.append("x" * (400 * 1024 - self.path.stat().st_size - 1))
+        self.assertTrue(self.hook("UserPromptSubmit"))
+        with self.path.open("a") as stream:
+            stream.write("x")
+        self.assertIsNone(self.hook("UserPromptSubmit"))
 
     def test_tail(self):
         self.usage(350000)

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -46,13 +47,22 @@ class RunnerTests(unittest.TestCase):
     @staticmethod
     def stop(proc):
         if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
+            proc.terminate()
+        proc.communicate(timeout=5)
 
     def finish(self, proc, ok=True):
-        out, err = proc.communicate(timeout=10)
+        out, err = proc.communicate(timeout=5)
         self.assertEqual(proc.returncode == 0, ok, out + err)
         return out + err
+
+    def refused(self, reason, *args, **kwargs):
+        self.assertIn(reason, self.finish(self.start(*args, **kwargs), False))
+
+    def shim(self, command, script):
+        path = self.root / command
+        path.write_text(f"#!/bin/sh\n{script}\nexec {shutil.which(command)} \"$@\"\n")
+        path.chmod(0o755)
+        self.env["PATH"] = str(self.root) + os.pathsep + self.env["PATH"]
 
     def check_call(self, sandbox):
         data = json.loads((self.logs / "job.jsonl").read_text())
@@ -83,12 +93,12 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_failed_write(self):
-        self.finish(self.start("write", "fail"), False)
+        self.refused("failed (7)", "write", "fail")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertTrue((self.tree / "change").exists())
 
     def test_missing_message(self):
-        self.finish(self.start("write", "missing"), False)
+        self.refused("Missing or empty COMMIT_MSG", "write", "missing")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertTrue((self.tree / "change").exists())
 
@@ -96,22 +106,77 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("No changes", self.finish(self.start("write", "empty"), False))
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
 
+    def test_rejected_commit(self):
+        hook = self.main / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.refused("rejected", "write", "stage")
+        self.assertTrue((self.tree / "COMMIT_MSG.txt").is_file())
+        self.assertEqual((self.tree / "COMMIT_MSG.txt").read_text(), "Add change\n")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "change")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+
+    def test_self_commit(self):
+        self.refused("changed HEAD", "write", "commit")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Agent commit")
+        self.assertTrue((self.tree / "COMMIT_MSG.txt").exists())
+
+    def test_failed_self_commit(self):
+        output = self.finish(self.start("write", "commit-fail"), False)
+        self.assertIn("changed HEAD", output)
+        self.assertIn("failed (7)", output)
+
+    def test_write_branch(self):
+        self.refused("branch", "write", "branch")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.git("symbolic-ref", "HEAD"), "refs/heads/other")
+
+    def test_detached(self):
+        self.git("switch", "--detach")
+        self.refused("detached HEAD", "write")
+        self.assertFalse((self.logs / "job.jsonl").exists())
+        self.finish(self.start())
+
+    def check_ignored(self, action):
+        (self.tree / ".gitignore").write_text("private*\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-m", "Ignore private files")
+        (self.tree / "private\nfile").touch()
+        self.refused("previously ignored", "write", action)
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Ignore private files")
+
+    def test_removed_ignore(self):
+        self.check_ignored("unignore")
+
+    def test_force_ignored(self):
+        self.check_ignored("force")
+
     def test_primary(self):
-        self.finish(self.start("write", tree=self.main), False)
+        self.shim("git", 'case "$*" in *--path-format*) exit 2 ;; esac')
+        self.refused("primary checkout", "write", tree=self.main)
+        self.assertFalse((self.logs / "job.jsonl").exists())
+
+    def test_unknown_common_dir(self):
+        self.shim("git", 'case "$*" in *--git-common-dir*) echo missing; exit ;; esac')
+        self.refused("Cannot resolve common", "write")
         self.assertFalse((self.logs / "job.jsonl").exists())
 
     def test_dirty(self):
         (self.tree / "local").touch()
-        self.finish(self.start("write"), False)
+        for mode in ("write", "review"):
+            self.refused("dirty worktree", mode)
         self.assertFalse((self.logs / "job.jsonl").exists())
 
     def test_invalid_inputs(self):
         for name in ("", "../bad", ".bad", "-bad", "a/b", "two words"):
-            self.finish(self.start(name=name), False)
-        self.finish(self.start("other"), False)
-        self.finish(self.start(tree=self.root), False)
+            self.refused("Invalid name", name=name)
+        self.refused("Invalid mode", "other")
+        self.refused("Expected a git worktree", tree=self.root)
+        self.refused("Expected a worktree directory", tree=self.task)
+        self.env["MAX_PARALLEL"] = "0"
+        self.refused("Invalid MAX_PARALLEL")
         self.task.unlink()
-        self.finish(self.start(), False)
+        self.refused("Cannot read task")
 
     def test_review(self):
         out = self.finish(self.start())
@@ -122,7 +187,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_stale_report(self):
         self.finish(self.start())
-        self.finish(self.start(action="silent"), False)
+        self.refused("Missing or empty review report", action="silent")
 
     def test_review_edit(self):
         self.assertIn("changed", self.finish(self.start(action="edit"), False))
@@ -133,32 +198,58 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
 
-    def test_dead_slot(self):
-        slot = self.logs / "slots/1"
-        slot.mkdir(parents=True)
-        dead = subprocess.Popen(["true"])
-        dead.wait()
-        (slot / "pid").write_text(str(dead.pid))
-        self.finish(self.start())
-        self.assertFalse(slot.exists())
+    def test_review_branch(self):
+        self.refused("branch", action="branch")
 
-    def test_slot_limit(self):
-        jobs = [self.start(action="sleep", name=name) for name in ("one", "two")]
-        for job in jobs:
-            self.finish(job)
-        first, second = sorted(json.loads(path.read_text())
-                               for path in self.logs.glob("*.last.md"))
-        self.assertLessEqual(first[1], second[0])
+    def wait_file(self, name):
+        path = self.logs / name
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if path.exists() and path.stat().st_size:
+                return path.read_text()
+            time.sleep(0.01)
+        self.fail(f"Timed out waiting for {name}")
+
+    def hold(self, mode="review", action="hold"):
+        job = self.start(mode, action)
+        self.wait_file("ready")
+        self.addCleanup((self.logs / "release").touch)
+        return job
+
+    def test_two_writers(self):
+        self.env["MAX_PARALLEL"] = "2"
+        job = self.hold("write")
+        self.refused("Worktree busy", "write", name="other")
+        self.finish(self.start(name="other", tree=self.main))
+        (self.logs / "release").touch()
+        self.finish(job)
+
+    def test_same_name(self):
+        self.env["MAX_PARALLEL"] = "2"
+        job = self.hold()
+        self.refused("Run name busy", tree=self.main)
+        (self.logs / "release").touch()
+        self.finish(job)
+
+    def test_slot_after_kill(self):
+        self.shim("sleep", 'echo waiting > "$LOG_DIR/waiting"')
+        job = self.hold()
+        job.kill()
+        self.finish(job, False)
+        second = self.start(name="other", tree=self.main)
+        self.wait_file("waiting")
+        self.assertFalse((self.logs / "other.last.md").exists())
+        (self.logs / "release").touch()
+        self.finish(second)
+        self.finish(self.start())
 
     def test_signal_releases_slot(self):
-        job = self.start(action="sleep")
-        report = self.logs / "job.last.md"
-        for _ in range(200):
-            if report.exists() and report.read_text() == "running":
-                break
-            time.sleep(0.01)
-        else:
-            self.fail("Agent did not start")
+        job = self.hold(action="ignore-term")
+        pid = int(self.wait_file("ready"))
         job.terminate()
         self.finish(job, False)
-        self.assertFalse((self.logs / "slots/1").exists())
+        self.assertEqual(job.returncode, 143)
+        self.assertTrue((self.logs / "term").exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.finish(self.start())

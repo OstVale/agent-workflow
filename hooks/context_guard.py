@@ -24,6 +24,8 @@ def context_size(path):
                 return 0
             if entry.get("type") == "assistant":
                 usage = entry["message"]["usage"]
+                if not any(key in usage for key in TOKENS):
+                    continue
                 return sum(int(usage.get(key, 0)) for key in TOKENS)
         except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             continue
@@ -66,7 +68,7 @@ def reminder(data):
             counter.write(str(count))
         os.replace(counter.name, state)
 
-    return (f"Context is {count // 1000} k tokens and will be compacted soon. "
+    return (f"Context is {count // 1000} k tokens. Compaction may be close. "
             "Write the current step, decisions, open questions and what you "
             "are waiting for to project files.")
 
